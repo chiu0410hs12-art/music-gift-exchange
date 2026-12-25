@@ -2,12 +2,27 @@ import express from "express";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  db,
+  applyMatch,
+  closeStorage,
   getParticipantById,
   getParticipantByToken,
   getRoomByCode,
+  initStorage,
+  insertParticipant as insertParticipantRow,
+  insertRoom as insertRoomRow,
+  listArchiveRooms,
   listParticipants,
+  listRoomSongPreviews,
+  markRevealed,
+  markUnwrapped,
+  nicknameTaken,
   nowIso,
+  pingStorage,
+  renameParticipant,
+  saveDemoReply,
+  saveGift as saveGiftRow,
+  saveReaction,
+  storageKind,
 } from "./lib/db.js";
 import { randomCode, randomId, randomToken } from "./lib/ids.js";
 import { derange } from "./lib/match.js";
@@ -74,6 +89,15 @@ const DEMO_REACTIONS = [
   { reaction: "很有畫面感", thankYou: "聽的時候腦袋裡出現一整段畫面，好喜歡這份禮物。" },
 ];
 
+/** 包住 async route，讓資料庫錯誤能交給錯誤處理 middleware。 */
+function route(handler) {
+  return (req, res, next) => {
+    Promise.resolve()
+      .then(() => handler(req, res, next))
+      .catch(next);
+  };
+}
+
 function originOf(req) {
   const forwardedProto = String(req.headers["x-forwarded-proto"] || "")
     .split(",")[0]
@@ -95,34 +119,44 @@ function linksFor(req, room, extras = {}) {
   };
 }
 
-function uniqueCode() {
+async function uniqueCode() {
   for (let i = 0; i < 12; i += 1) {
     const code = randomCode();
-    if (!getRoomByCode(code)) return code;
+    if (!(await getRoomByCode(code))) return code;
   }
   throw httpError(500, "房間代碼產生失敗，請再試一次");
 }
 
-function insertRoom({ name, description, anonymous, isDemo = false }) {
-  const room = {
-    id: randomId(),
-    code: uniqueCode(),
-    name,
-    description,
-    anonymous: anonymous ? 1 : 0,
-    host_token: randomToken(),
-    status: "lobby",
-    is_demo: isDemo ? 1 : 0,
-    created_at: nowIso(),
-  };
-  db.prepare(
-    `INSERT INTO rooms (id, code, name, description, anonymous, host_token, status, is_demo, created_at)
-     VALUES (@id, @code, @name, @description, @anonymous, @host_token, @status, @is_demo, @created_at)`
-  ).run(room);
-  return room;
+function isUniqueViolation(err) {
+  return err?.code === "23505" || /UNIQUE constraint failed/i.test(String(err?.message || ""));
 }
 
-function insertParticipant(roomId, { nickname, isDemoBot = false }) {
+async function insertRoom({ name, description, anonymous, isDemo = false, publicArchive = true }) {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const room = {
+      id: randomId(),
+      code: await uniqueCode(),
+      name,
+      description,
+      anonymous: anonymous ? 1 : 0,
+      host_token: randomToken(),
+      status: "lobby",
+      is_demo: isDemo ? 1 : 0,
+      created_at: nowIso(),
+      is_public_archive: publicArchive ? 1 : 0,
+    };
+    try {
+      await insertRoomRow(room);
+      return room;
+    } catch (err) {
+      // 同時建立房間時若代碼剛好撞到，換一個代碼再試。
+      if (!isUniqueViolation(err)) throw err;
+    }
+  }
+  throw httpError(500, "房間代碼產生失敗，請再試一次");
+}
+
+async function insertParticipant(roomId, { nickname, isDemoBot = false }) {
   const person = {
     id: randomId(),
     room_id: roomId,
@@ -131,20 +165,8 @@ function insertParticipant(roomId, { nickname, isDemoBot = false }) {
     created_at: nowIso(),
     is_demo_bot: isDemoBot ? 1 : 0,
   };
-  db.prepare(
-    `INSERT INTO participants (id, room_id, nickname, token, is_demo_bot, created_at)
-     VALUES (@id, @room_id, @nickname, @token, @is_demo_bot, @created_at)`
-  ).run(person);
+  await insertParticipantRow(person);
   return getParticipantById(person.id);
-}
-
-function nicknameTaken(roomId, nickname, exceptId = null) {
-  const row = db
-    .prepare(
-      "SELECT id FROM participants WHERE room_id = ? AND nickname = ? AND id != ?"
-    )
-    .get(roomId, nickname, exceptId || "");
-  return Boolean(row);
 }
 
 async function hydrateGift(body) {
@@ -181,40 +203,24 @@ async function hydrateGift(body) {
   };
 }
 
-function saveGift(participantId, gift) {
-  db.prepare(
-    `UPDATE participants SET
-      song_url = @song_url,
-      song_title = @song_title,
-      song_artist = @song_artist,
-      listen_tag = @listen_tag,
-      wrap_style = @wrap_style,
-      note = @note,
-      media_kind = @media_kind,
-      embed_url = @embed_url,
-      watch_url = @watch_url,
-      thumb_url = @thumb_url,
-      submitted = 1
-     WHERE id = @id`
-  ).run({ ...gift, id: participantId });
+async function saveGift(participantId, gift) {
+  await saveGiftRow(participantId, gift);
 }
 
-function maybeAdvanceDemo(room) {
+async function maybeAdvanceDemo(room) {
   if (!room.is_demo || room.status === "lobby") return;
-  const people = listParticipants(room.id);
+  const people = await listParticipants(room.id);
   const bots = people.filter((p) => p.is_demo_bot);
   const stamp = Date.now();
 
   for (const bot of bots) {
     if (!bot.assigned_from_id) continue;
     if (!bot.unwrapped) {
-      db.prepare("UPDATE participants SET unwrapped = 1 WHERE id = ?").run(bot.id);
+      await markUnwrapped(bot.id);
     }
     if (!bot.reaction) {
       const pick = DEMO_REACTIONS[stamp % DEMO_REACTIONS.length];
-      db.prepare(
-        "UPDATE participants SET reaction = ?, thank_you = ? WHERE id = ?"
-      ).run(pick.reaction, pick.thankYou, bot.id);
+      await saveDemoReply(bot.id, pick.reaction, pick.thankYou);
     }
   }
 }
@@ -243,10 +249,10 @@ function songPayload(person) {
   };
 }
 
-function roomState(req, room, { hostToken, meToken }) {
-  maybeAdvanceDemo(room);
-  const freshRoom = getRoomByCode(room.code);
-  const people = listParticipants(freshRoom.id);
+async function roomState(req, room, { hostToken, meToken }) {
+  await maybeAdvanceDemo(room);
+  const freshRoom = await getRoomByCode(room.code);
+  const people = await listParticipants(freshRoom.id);
   const isHost = Boolean(hostToken && hostToken === freshRoom.host_token);
   const me = meToken ? people.find((p) => p.token === meToken) : null;
   const submitted = people.filter((p) => p.submitted);
@@ -259,6 +265,8 @@ function roomState(req, room, { hostToken, meToken }) {
       anonymous: Boolean(freshRoom.anonymous),
       status: freshRoom.status,
       isDemo: Boolean(freshRoom.is_demo),
+      isPublicArchive: freshRoom.is_public_archive !== 0,
+      revealedAt: freshRoom.status === "revealed" ? freshRoom.revealed_at || null : null,
       submittedCount: submitted.length,
       participantCount: people.length,
     },
@@ -341,8 +349,8 @@ function roomState(req, room, { hostToken, meToken }) {
   return payload;
 }
 
-function loadRoom(req) {
-  const room = getRoomByCode(req.params.code);
+async function loadRoom(req) {
+  const room = await getRoomByCode(req.params.code);
   if (!room) throw httpError(404, "找不到這個房間，邀請連結可能失效了");
   return room;
 }
@@ -353,56 +361,97 @@ function requireHost(room, token) {
   }
 }
 
-function requireMe(room, token) {
-  const me = getParticipantByToken(token);
+async function requireMe(room, token) {
+  const me = await getParticipantByToken(token);
   if (!me || me.room_id !== room.id) {
     throw httpError(403, "請用你的專屬回房連結，或重新加入這個房間");
   }
   return me;
 }
 
-app.get("/api/health", (_req, res) => {
-  res.json({ ok: true });
-});
+function roomSummary(room) {
+  return {
+    code: room.code,
+    name: room.name,
+    description: room.description,
+    anonymous: Boolean(room.anonymous),
+    status: room.status,
+    isPublicArchive: room.is_public_archive !== 0,
+  };
+}
 
-app.post("/api/rooms", (req, res, next) => {
-  try {
+app.get(
+  "/api/health",
+  route(async (_req, res) => {
+    try {
+      await pingStorage();
+      res.json({ ok: true, storage: storageKind });
+    } catch (err) {
+      console.error("[health] 資料庫無法連線：", err.message);
+      res.status(503).json({ ok: false, storage: storageKind });
+    }
+  })
+);
+
+app.get(
+  "/api/archive",
+  route(async (_req, res) => {
+    const rooms = await listArchiveRooms(50);
+    const items = [];
+    for (const room of rooms) {
+      const songs = await listRoomSongPreviews(room.code);
+      items.push({
+        code: room.code,
+        title: room.name,
+        description: room.description || "",
+        revealedAt: room.revealed_at || room.created_at,
+        giftCount: Number(room.gift_count) || 0,
+        preview: songs.slice(0, 3).map((s) => ({
+          title: s.song_title || "未命名的歌",
+          artist: s.song_artist || "",
+        })),
+        url: `/r/${room.code}`,
+      });
+    }
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ items });
+  })
+);
+
+app.post(
+  "/api/rooms",
+  route(async (req, res) => {
     const name = cleanText(req.body?.name, 40);
     if (!name) throw httpError(400, "請幫這個房間取個名字或主題");
     const description = cleanMultiline(req.body?.description, 160);
     const anonymous = req.body?.anonymous !== false;
-    const room = insertRoom({ name, description, anonymous });
+    const publicArchive = req.body?.publicArchive !== false;
+    const room = await insertRoom({ name, description, anonymous, publicArchive });
     res.json({
-      room: {
-        code: room.code,
-        name: room.name,
-        description: room.description,
-        anonymous: Boolean(room.anonymous),
-        status: room.status,
-      },
+      room: roomSummary(room),
       hostToken: room.host_token,
       links: linksFor(req, room),
     });
-  } catch (err) {
-    next(err);
-  }
-});
+  })
+);
 
-app.post("/api/demo", (req, res, next) => {
-  try {
-    const room = insertRoom({
+app.post(
+  "/api/demo",
+  route(async (req, res) => {
+    const room = await insertRoom({
       name: "範例房間・交換一首最近循環的歌",
       description: "這是一鍵體驗用的房間。三位朋友已經把禮物放進堆裡，等你包好自己的那一份。",
       anonymous: true,
       isDemo: true,
+      publicArchive: false,
     });
     for (const friend of DEMO_FRIENDS) {
-      const bot = insertParticipant(room.id, {
+      const bot = await insertParticipant(room.id, {
         nickname: friend.nickname,
         isDemoBot: true,
       });
       const media = parseMediaUrl(friend.songUrl);
-      saveGift(bot.id, {
+      await saveGift(bot.id, {
         song_url: media.watchUrl,
         song_title: friend.songTitle,
         song_artist: friend.songArtist,
@@ -417,215 +466,191 @@ app.post("/api/demo", (req, res, next) => {
     }
     res.json({
       room: {
-        code: room.code,
-        name: room.name,
-        description: room.description,
+        ...roomSummary(room),
         anonymous: true,
-        status: room.status,
         isDemo: true,
       },
       hostToken: room.host_token,
       links: linksFor(req, room),
     });
-  } catch (err) {
-    next(err);
-  }
-});
+  })
+);
 
-app.get("/api/rooms/:code", (req, res, next) => {
-  try {
-    const room = loadRoom(req);
+app.get(
+  "/api/rooms/:code",
+  route(async (req, res) => {
+    const room = await loadRoom(req);
     res.json(
-      roomState(req, room, {
+      await roomState(req, room, {
         hostToken: req.query.host,
         meToken: req.query.me,
       })
     );
-  } catch (err) {
-    next(err);
-  }
-});
+  })
+);
 
-app.post("/api/rooms/:code/join", (req, res, next) => {
-  try {
-    const room = loadRoom(req);
+app.post(
+  "/api/rooms/:code/join",
+  route(async (req, res) => {
+    const room = await loadRoom(req);
     if (room.status !== "lobby") {
       throw httpError(409, "這個房間已經開始交換，不能再加入新朋友了");
     }
     const nickname = requireNickname(req.body?.nickname);
-    if (nicknameTaken(room.id, nickname)) {
+    if (await nicknameTaken(room.id, nickname)) {
       throw httpError(409, "這個暱稱已經有人用了，換一個吧");
     }
-    const me = insertParticipant(room.id, { nickname });
+    const me = await insertParticipant(room.id, { nickname });
     res.json({
       participantToken: me.token,
       nickname: me.nickname,
       links: linksFor(req, room, { participantToken: me.token }),
     });
-  } catch (err) {
-    next(err);
-  }
-});
+  })
+);
 
-app.post("/api/rooms/:code/gift", async (req, res, next) => {
-  try {
-    const room = loadRoom(req);
+app.post(
+  "/api/rooms/:code/gift",
+  route(async (req, res) => {
+    const room = await loadRoom(req);
     if (room.status !== "lobby") {
       throw httpError(409, "已經抽籤了，禮物不能再改");
     }
 
     let me = req.body?.participantToken
-      ? getParticipantByToken(req.body.participantToken)
+      ? await getParticipantByToken(req.body.participantToken)
       : null;
     if (me && me.room_id !== room.id) me = null;
 
     const nickname = req.body?.nickname ? requireNickname(req.body.nickname) : me?.nickname;
     if (!me) {
       if (!nickname) throw httpError(400, "請先寫下你的暱稱");
-      if (nicknameTaken(room.id, nickname)) {
+      if (await nicknameTaken(room.id, nickname)) {
         throw httpError(409, "這個暱稱已經有人用了，換一個吧");
       }
-      me = insertParticipant(room.id, { nickname });
+      me = await insertParticipant(room.id, { nickname });
     } else if (nickname && nickname !== me.nickname) {
-      if (nicknameTaken(room.id, nickname, me.id)) {
+      if (await nicknameTaken(room.id, nickname, me.id)) {
         throw httpError(409, "這個暱稱已經有人用了，換一個吧");
       }
-      db.prepare("UPDATE participants SET nickname = ? WHERE id = ?").run(nickname, me.id);
+      await renameParticipant(me.id, nickname);
     }
 
     const gift = await hydrateGift(req.body || {});
-    saveGift(me.id, gift);
-    const fresh = getParticipantByToken(me.token);
+    await saveGift(me.id, gift);
+    const fresh = await getParticipantByToken(me.token);
     res.json({
       participantToken: fresh.token,
-      state: roomState(req, room, {
+      state: await roomState(req, room, {
         hostToken: req.body?.hostToken,
         meToken: fresh.token,
       }),
     });
-  } catch (err) {
-    next(err);
-  }
-});
+  })
+);
 
-app.post("/api/rooms/:code/match", (req, res, next) => {
-  try {
-    const room = loadRoom(req);
+app.post(
+  "/api/rooms/:code/match",
+  route(async (req, res) => {
+    const room = await loadRoom(req);
     requireHost(room, req.body?.hostToken);
     if (room.status !== "lobby") throw httpError(409, "這個房間已經抽過籤了");
 
-    const submitted = listParticipants(room.id).filter((p) => p.submitted);
+    const submitted = (await listParticipants(room.id)).filter((p) => p.submitted);
     if (submitted.length < 2) {
       throw httpError(400, "至少要有兩份包好的禮物，才能開始抽籤");
     }
 
     const assignment = derange(submitted.map((p) => p.id));
-    const update = db.prepare(
-      "UPDATE participants SET assigned_from_id = ? WHERE id = ?"
-    );
-    db.exec("BEGIN");
-    try {
-      for (const receiver of submitted) {
-        update.run(assignment.get(receiver.id), receiver.id);
-      }
-      db.prepare("UPDATE rooms SET status = 'matched' WHERE id = ?").run(room.id);
-      db.exec("COMMIT");
-    } catch (err) {
-      db.exec("ROLLBACK");
-      throw err;
-    }
+    const ok = await applyMatch(room.id, assignment);
+    if (!ok) throw httpError(409, "這個房間已經抽過籤了");
 
     res.json(
-      roomState(req, getRoomByCode(room.code), {
+      await roomState(req, await getRoomByCode(room.code), {
         hostToken: req.body.hostToken,
         meToken: req.body.participantToken,
       })
     );
-  } catch (err) {
-    next(err);
-  }
-});
+  })
+);
 
-app.post("/api/rooms/:code/unwrap", (req, res, next) => {
-  try {
-    const room = loadRoom(req);
+app.post(
+  "/api/rooms/:code/unwrap",
+  route(async (req, res) => {
+    const room = await loadRoom(req);
     if (room.status === "lobby") throw httpError(409, "還沒抽籤，禮物還不能拆");
-    const me = requireMe(room, req.body?.participantToken);
+    const me = await requireMe(room, req.body?.participantToken);
     if (!me.submitted || !me.assigned_from_id) {
       throw httpError(400, "你還沒有收到禮物");
     }
-    db.prepare("UPDATE participants SET unwrapped = 1 WHERE id = ?").run(me.id);
+    await markUnwrapped(me.id);
     res.json(
-      roomState(req, room, {
+      await roomState(req, room, {
         hostToken: req.body?.hostToken,
         meToken: me.token,
       })
     );
-  } catch (err) {
-    next(err);
-  }
-});
+  })
+);
 
-app.post("/api/rooms/:code/react", (req, res, next) => {
-  try {
-    const room = loadRoom(req);
+app.post(
+  "/api/rooms/:code/react",
+  route(async (req, res) => {
+    const room = await loadRoom(req);
     if (room.status === "lobby") throw httpError(409, "還沒拆禮物，不能回信");
-    const me = requireMe(room, req.body?.participantToken);
+    const me = await requireMe(room, req.body?.participantToken);
     if (!me.unwrapped) throw httpError(400, "先拆開禮物，再寫回信吧");
     const reaction = REACTIONS.includes(req.body?.reaction)
       ? req.body.reaction
       : cleanText(req.body?.reaction, 12);
     const thankYou = cleanMultiline(req.body?.thankYou, 160);
     if (!reaction && !thankYou) throw httpError(400, "選一個心情，或寫一句謝謝");
-    db.prepare(
-      "UPDATE participants SET reaction = ?, thank_you = ? WHERE id = ?"
-    ).run(reaction, thankYou, me.id);
+    await saveReaction(me.id, reaction, thankYou);
     res.json(
-      roomState(req, room, {
+      await roomState(req, room, {
         hostToken: req.body?.hostToken,
         meToken: me.token,
       })
     );
-  } catch (err) {
-    next(err);
-  }
-});
+  })
+);
 
-app.post("/api/rooms/:code/reveal", (req, res, next) => {
-  try {
-    const room = loadRoom(req);
+app.post(
+  "/api/rooms/:code/reveal",
+  route(async (req, res) => {
+    const room = await loadRoom(req);
     requireHost(room, req.body?.hostToken);
     if (room.status === "lobby") throw httpError(409, "還沒抽籤，現在還不能揭曉");
-    db.prepare("UPDATE rooms SET status = 'revealed' WHERE id = ?").run(room.id);
+    await markRevealed(room.id, nowIso());
     res.json(
-      roomState(req, getRoomByCode(room.code), {
+      await roomState(req, await getRoomByCode(room.code), {
         hostToken: req.body.hostToken,
         meToken: req.body.participantToken,
       })
     );
-  } catch (err) {
-    next(err);
-  }
-});
+  })
+);
 
-app.post("/api/preview", async (req, res, next) => {
-  try {
+app.post(
+  "/api/preview",
+  route(async (req, res) => {
     const songUrl = cleanText(req.body?.songUrl, 500);
     let media = parseMediaUrl(songUrl);
     if (media.kind === "link") media = await resolveSpotifyShortLink(songUrl);
     const meta = await fetchOEmbed(media);
     res.json({ media, meta });
-  } catch (err) {
-    next(err);
-  }
-});
+  })
+);
 
-app.get("/r/:code", (_req, res) => {
+function sendApp(_req, res) {
   res.sendFile(path.join(__dirname, "public", "index.html"));
-});
+}
+
+app.get(["/r/:code", "/archive", "/new"], sendApp);
 
 app.use((err, _req, res, _next) => {
   const status = err.status || 500;
+  if (status >= 500) console.error("[server]", err);
   res.status(status).json({
     error: status === 500 ? "伺服器忙線中，請稍後再試" : err.message,
   });
@@ -635,9 +660,29 @@ const isMain =
   process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1]);
 
 if (isMain) {
-  app.listen(PORT, "0.0.0.0", () => {
+  try {
+    await initStorage();
+    console.log(`資料庫已就緒（${storageKind === "postgres" ? "Postgres" : "SQLite"}）`);
+  } catch (err) {
+    console.error(
+      `[db] 資料庫初始化失敗（${storageKind === "postgres" ? "Postgres，請確認 DATABASE_URL 是否正確、資料庫是否可連線" : "SQLite，請確認 DATA_DIR 可寫入"}）：`,
+      err.message
+    );
+    process.exit(1);
+  }
+
+  const server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`音樂交換禮物 running on http://0.0.0.0:${PORT}`);
   });
+
+  for (const signal of ["SIGTERM", "SIGINT"]) {
+    process.on(signal, () => {
+      server.close(() => {
+        closeStorage().finally(() => process.exit(0));
+      });
+      setTimeout(() => process.exit(0), 5000).unref();
+    });
+  }
 }
 
-export { app };
+export { app, initStorage };

@@ -1,3 +1,5 @@
+import { buildPlaylistText, formatTaipeiDate } from "./playlist-text.js";
+
 const WRAP_LABELS = {
   crimson: "紅底金點",
   forest: "森林格紋",
@@ -18,6 +20,7 @@ const state = {
   unwrapPlaying: false,
   draft: emptyDraft(),
   pollTimer: null,
+  archive: null,
 };
 
 function emptyDraft() {
@@ -35,6 +38,7 @@ function emptyDraft() {
     roomDesc: "",
     reaction: "",
     thankYou: "",
+    publicArchive: true,
   };
 }
 
@@ -67,19 +71,58 @@ function toast(message) {
   }, 2200);
 }
 
-async function copyText(text) {
+function legacyCopy(text) {
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.setAttribute("readonly", "");
+  area.style.position = "fixed";
+  area.style.top = "0";
+  area.style.left = "0";
+  area.style.opacity = "0";
+  document.body.appendChild(area);
+  const selection = document.getSelection();
+  const previous = selection && selection.rangeCount ? selection.getRangeAt(0) : null;
+  area.focus();
+  area.select();
+  area.setSelectionRange(0, text.length);
+  let ok = false;
   try {
-    await navigator.clipboard.writeText(text);
-    toast("已複製");
+    ok = document.execCommand("copy");
   } catch {
-    const area = document.createElement("textarea");
-    area.value = text;
-    document.body.appendChild(area);
-    area.select();
-    document.execCommand("copy");
-    area.remove();
-    toast("已複製");
+    ok = false;
   }
+  area.remove();
+  if (previous && selection) {
+    selection.removeAllRanges();
+    selection.addRange(previous);
+  }
+  return ok;
+}
+
+/** 先用 Clipboard API，失敗（例如 LINE 內建瀏覽器）再退回隱藏 textarea。 */
+async function writeClipboard(text) {
+  if (navigator.clipboard && window.isSecureContext !== false) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // 改用備援方式
+    }
+  }
+  return legacyCopy(text);
+}
+
+async function copyText(text, successMessage = "已複製") {
+  const ok = await writeClipboard(text);
+  toast(ok ? successMessage : "複製失敗，請長按選取文字手動複製");
+  return ok;
+}
+
+async function copyPlaylist() {
+  if (!state.data || state.data.room?.status !== "revealed") return;
+  const roomUrl = `${location.origin}/r/${state.data.room.code}`;
+  const text = buildPlaylistText(state.data, roomUrl);
+  await copyText(text, "已複製本場歌單，可以貼到 LINE 囉！");
 }
 
 async function api(path, options = {}) {
@@ -152,6 +195,8 @@ async function refreshRoom({ quiet = false } = {}) {
     state.draft.roomName = document.getElementById("roomName").value;
     state.draft.roomDesc = document.getElementById("roomDesc").value;
     state.draft.anonymous = document.getElementById("anonymous").checked;
+    const archiveBox = document.getElementById("publicArchive");
+    if (archiveBox) state.draft.publicArchive = archiveBox.checked;
     return;
   }
   render();
@@ -215,6 +260,7 @@ function renderHome() {
     <div class="stack">
       <button class="btn btn-primary" data-go="/new">開新房間</button>
       <button class="btn btn-secondary" id="demoBtn">一鍵體驗範例房間</button>
+      <button class="btn btn-secondary" data-go="/archive">交換紀念牆</button>
       <div class="card soft">
         <h2>怎麼玩</h2>
         <p>主持人開房間、把邀請連結丟到 LINE。每位朋友寫暱稱、貼上 YouTube 或 Spotify，選包裝紙，再夾一張小紙條。人到齊後抽籤，拆禮物、聽歌、回一封短信。</p>
@@ -240,6 +286,10 @@ function renderCreate() {
       <label class="switch">
         <input id="anonymous" type="checkbox" ${state.draft.anonymous ? "checked" : ""} />
         <span>送禮人先保持神秘，等主持人按下「揭曉送禮人」再公開。</span>
+      </label>
+      <label class="switch">
+        <input id="publicArchive" type="checkbox" ${state.draft.publicArchive ? "checked" : ""} />
+        <span>結束後記進交換紀念牆（揭曉後，知道紀念牆的朋友可以回來看這場歌單）</span>
       </label>
       <button class="btn btn-primary" id="createBtn">建立房間</button>
       <button class="btn btn-ghost" data-go="/">回首頁</button>
@@ -566,10 +616,84 @@ function renderReveal() {
           )
           .join("")}
       </div>
-      ${isHost ? `<p class="muted">這份歌單可以截圖，或把房間連結再傳一次。</p>` : ""}
+      <div class="card stack copy-card">
+        <h3>把這場交換留一份</h3>
+        <p class="muted">一鍵複製整份歌單（誰送給誰、歌名、連結、小紙條和回信），就能貼到 LINE 記事本保存。</p>
+        <button class="btn btn-primary" id="copyPlaylistBtn">一鍵複製本場歌單</button>
+        ${room.isPublicArchive === false ? "" : `<button class="btn btn-secondary" data-go="/archive">到交換紀念牆看看</button>`}
+      </div>
+      ${isHost ? `<p class="muted">這份歌單也可以截圖，或把房間連結再傳一次。</p>` : ""}
       <button class="btn btn-secondary" id="backGiftBtn">回到我的禮物</button>
     </div>
   `;
+}
+
+function archiveCard(item) {
+  const date = formatTaipeiDate(item.revealedAt);
+  const preview = (item.preview || [])
+    .map(
+      (song) =>
+        `<li>🎵 ${escapeHtml(song.title)}${song.artist ? ` － ${escapeHtml(song.artist)}` : ""}</li>`
+    )
+    .join("");
+  const more = item.giftCount > (item.preview || []).length
+    ? `<li class="muted">…還有 ${item.giftCount - item.preview.length} 首</li>`
+    : "";
+  return `
+    <a class="memory-card" href="${escapeHtml(item.url || `/r/${item.code}`)}" data-link>
+      <div class="memory-head">
+        <span class="kicker">${date ? `${escapeHtml(date)} 揭曉` : "已揭曉"}</span>
+        <span class="pill">${Number(item.giftCount) || 0} 首歌</span>
+      </div>
+      <h3>${escapeHtml(item.title)}</h3>
+      ${item.description ? `<p class="muted">${escapeHtml(item.description)}</p>` : ""}
+      ${preview ? `<ul class="memory-songs">${preview}${more}</ul>` : ""}
+      <span class="memory-link">回來看這場歌單 →</span>
+    </a>
+  `;
+}
+
+function renderArchive() {
+  const items = state.archive;
+  let body;
+  if (items === null) {
+    body = `<p class="boot">正在翻開紀念冊…</p>`;
+  } else if (!items.length) {
+    body = `
+      <div class="card soft memory-empty">
+        <div class="memory-empty-icon" aria-hidden="true">🎁</div>
+        <h3>紀念牆還空空的</h3>
+        <p class="muted">等第一場交換揭曉之後，歌單就會出現在這裡。現在就開一個房間，和朋友交換一首歌吧！</p>
+        <button class="btn btn-primary" data-go="/new">開新房間</button>
+      </div>`;
+  } else {
+    body = `<div class="memory-list">${items.map(archiveCard).join("")}</div>`;
+  }
+  app.innerHTML = `
+    ${topbar()}
+    <div class="stack">
+      <div class="card">
+        <div class="kicker">交換紀念牆</div>
+        <h2>那些一起聽過的歌</h2>
+        <p class="muted">每一場揭曉、而且選擇記進紀念牆的交換，都會留在這裡。點進去就能重新聽歌、看小紙條和回信。</p>
+      </div>
+      ${errorBox()}
+      ${body}
+      <button class="btn btn-ghost" data-go="/">回首頁</button>
+    </div>
+  `;
+}
+
+async function loadArchive() {
+  try {
+    const data = await api("/api/archive");
+    state.archive = Array.isArray(data.items) ? data.items : [];
+    state.error = "";
+  } catch (err) {
+    state.archive = [];
+    state.error = err.message;
+  }
+  if (state.view === "archive") renderArchive();
 }
 
 function currentView() {
@@ -589,6 +713,7 @@ function render() {
   const view = currentView();
   if (state.view === "home") return renderHome();
   if (state.view === "create") return renderCreate();
+  if (state.view === "archive") return renderArchive();
   if (view === "created") return renderCreated();
   if (view === "join") return renderJoin();
   if (view === "lobby") return renderLobby();
@@ -623,6 +748,8 @@ async function createRoom() {
   state.draft.roomName = document.getElementById("roomName").value;
   state.draft.roomDesc = document.getElementById("roomDesc").value;
   state.draft.anonymous = document.getElementById("anonymous").checked;
+  const archiveBox = document.getElementById("publicArchive");
+  if (archiveBox) state.draft.publicArchive = archiveBox.checked;
   state.busy = true;
   try {
     const data = await api("/api/rooms", {
@@ -631,6 +758,7 @@ async function createRoom() {
         name: state.draft.roomName,
         description: state.draft.roomDesc,
         anonymous: state.draft.anonymous,
+        publicArchive: state.draft.publicArchive,
       }),
     });
     const roomName = state.draft.roomName;
@@ -880,6 +1008,7 @@ app.addEventListener("click", async (event) => {
     state.view = "reveal";
     render();
   }
+  if (id === "copyPlaylistBtn") copyPlaylist();
 });
 
 window.addEventListener("popstate", boot);
@@ -898,7 +1027,18 @@ async function boot() {
   }
   if (path === "/new") {
     state.view = "create";
+    state.data = null;
+    state.roomCode = null;
     render();
+    return;
+  }
+  if (path === "/archive" || path === "/archive/") {
+    state.view = "archive";
+    state.data = null;
+    state.roomCode = null;
+    state.archive = null;
+    renderArchive();
+    await loadArchive();
     return;
   }
   const match = path.match(/^\/r\/([A-Za-z0-9]+)$/);

@@ -38,7 +38,7 @@ async function json(pathname, options) {
 test("full room flow with derangement, unwrap, reply, and reveal", async (t) => {
   const child = spawn(process.execPath, ["server.js"], {
     cwd: path.resolve("."),
-    env: { ...process.env, PORT: String(port), DATA_DIR: dataDir },
+    env: { ...process.env, DATABASE_URL: "", PORT: String(port), DATA_DIR: dataDir },
     stdio: "pipe",
   });
   t.after(() => {
