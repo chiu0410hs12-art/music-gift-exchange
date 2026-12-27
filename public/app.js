@@ -190,10 +190,10 @@ async function refreshRoom({ quiet = false } = {}) {
   }
   const thankYou = document.getElementById("thankYou");
   if (quiet && thankYou) {
+    // Keep the live reply field. iOS can drop focus or skip composition
+    // events, so a quiet poll must not rebuild #app while this form exists.
     state.draft.thankYou = thankYou.value;
-    // Replacing #app while the reply box is focused drops iOS keyboard
-    // focus and can wipe in-progress Zhuyin/IME composition.
-    if (isEditingThankYou(thankYou)) return;
+    return;
   }
   if (quiet && document.getElementById("roomName")) {
     state.draft.roomName = document.getElementById("roomName").value;
@@ -723,11 +723,6 @@ function render() {
   if (view === "lobby") return renderLobby();
   if (view === "reveal") return renderReveal();
   return renderUnwrap();
-}
-
-function isEditingThankYou(el = document.getElementById("thankYou")) {
-  if (!el) return false;
-  return document.activeElement === el || el.dataset.composing === "1";
 }
 
 function readDraftFromForm() {

@@ -1,4 +1,6 @@
+import crypto from "node:crypto";
 import express from "express";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -43,13 +45,56 @@ const PORT = Number(process.env.PORT || 3000);
 
 app.set("trust proxy", 1);
 app.use(express.json({ limit: "32kb" }));
+
+const PUBLIC_DIR = path.join(__dirname, "public");
+
+function publicFile(name) {
+  return path.join(PUBLIC_DIR, name);
+}
+
+function assetVersion(name) {
+  return crypto.createHash("sha256").update(fs.readFileSync(publicFile(name))).digest("hex").slice(0, 12);
+}
+
+function setStaticCacheHeaders(res, filePath) {
+  if (/\.(?:js|css)$/i.test(filePath)) {
+    res.setHeader("Cache-Control", "no-store, max-age=0, must-revalidate");
+    res.setHeader("CDN-Cache-Control", "no-store");
+    res.setHeader("Cloudflare-CDN-Cache-Control", "no-store");
+    return;
+  }
+  res.setHeader("Cache-Control", "no-cache");
+}
+
+function sendApp(_req, res) {
+  const html = fs
+    .readFileSync(publicFile("index.html"), "utf8")
+    .replace('href="/styles.css"', `href="/styles.css?v=${assetVersion("styles.css")}"`)
+    .replace('src="/app.js"', `src="/app.js?v=${assetVersion("app.js")}"`);
+  res.setHeader("Cache-Control", "no-cache");
+  res.type("html").send(html);
+}
+
+function sendAppScript(_req, res) {
+  const source = fs
+    .readFileSync(publicFile("app.js"), "utf8")
+    .replace(
+      'from "./playlist-text.js"',
+      `from "./playlist-text.js?v=${assetVersion("playlist-text.js")}"`
+    );
+  setStaticCacheHeaders(res, "app.js");
+  res.type("application/javascript").send(source);
+}
+
+app.get(["/", "/index.html", "/r/:code", "/archive", "/new"], sendApp);
+app.get("/app.js", sendAppScript);
+
 app.use(
-  express.static(path.join(__dirname, "public"), {
+  express.static(PUBLIC_DIR, {
     etag: true,
     maxAge: 0,
-    setHeaders(res) {
-      res.setHeader("Cache-Control", "no-cache");
-    },
+    index: false,
+    setHeaders: setStaticCacheHeaders,
   })
 );
 
@@ -641,12 +686,6 @@ app.post(
     res.json({ media, meta });
   })
 );
-
-function sendApp(_req, res) {
-  res.sendFile(path.join(__dirname, "public", "index.html"));
-}
-
-app.get(["/r/:code", "/archive", "/new"], sendApp);
 
 app.use((err, _req, res, _next) => {
   const status = err.status || 500;

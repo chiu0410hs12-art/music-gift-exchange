@@ -259,4 +259,80 @@ test("reply textarea keeps focus and draft across quiet room polls", async (t) =
   assert.equal(after.value, "ㄎ");
   assert.equal(after.marker, "keep-me");
   assert.equal(after.composing, "1");
+
+  const blurred = await session.cdp.eval(`
+    (() => {
+      const el = document.getElementById("thankYou");
+      el.dataset.composing = "";
+      el.blur();
+      el.value = "ㄌ";
+      window.__thankYouNode = el;
+      return {
+        focused: document.activeElement === el,
+        value: el.value,
+      };
+    })()
+  `);
+  assert.equal(blurred.focused, false);
+  assert.equal(blurred.value, "ㄌ");
+
+  await wait(3200);
+
+  const afterBlur = await session.cdp.eval(`
+    (() => {
+      const el = document.getElementById("thankYou");
+      return {
+        found: Boolean(el),
+        sameNode: el === window.__thankYouNode,
+        value: el ? el.value : null,
+        marker: el ? el.dataset.marker || null : null,
+      };
+    })()
+  `);
+  assert.equal(afterBlur.found, true);
+  assert.equal(afterBlur.sameNode, true);
+  assert.equal(afterBlur.value, "ㄌ");
+  assert.equal(afterBlur.marker, "keep-me");
+});
+
+test("HTML cache-busts app.js and styles.css", async (t) => {
+  const child = spawn(process.execPath, ["server.js"], {
+    cwd: path.resolve("."),
+    env: { ...process.env, DATABASE_URL: "", PORT: "3472", DATA_DIR: dataDir },
+    stdio: "pipe",
+  });
+  t.after(() => {
+    child.kill("SIGTERM");
+  });
+
+  const cacheBase = "http://127.0.0.1:3472";
+  for (let i = 0; i < 40; i += 1) {
+    try {
+      const res = await fetch(`${cacheBase}/api/health`);
+      if (res.ok) break;
+    } catch {
+      // retry
+    }
+    await wait(100);
+    if (i === 39) throw new Error("server did not start");
+  }
+
+  const home = await fetch(`${cacheBase}/`);
+  const html = await home.text();
+  assert.equal(home.status, 200);
+  assert.match(html, /\/app\.js\?v=[a-f0-9]{12}/);
+  assert.match(html, /\/styles\.css\?v=[a-f0-9]{12}/);
+  assert.doesNotMatch(html, /src="\/app\.js"/);
+  assert.doesNotMatch(html, /href="\/styles\.css"/);
+
+  const roomPage = await fetch(`${cacheBase}/r/ABCDEF`);
+  assert.match(await roomPage.text(), /\/app\.js\?v=[a-f0-9]{12}/);
+
+  const script = await fetch(`${cacheBase}/app.js`);
+  const scriptText = await script.text();
+  assert.match(script.headers.get("cache-control") || "", /no-store/);
+  assert.match(scriptText, /from "\.\/playlist-text\.js\?v=[a-f0-9]{12}"/);
+
+  const css = await fetch(`${cacheBase}/styles.css`);
+  assert.match(css.headers.get("cache-control") || "", /no-store/);
 });
