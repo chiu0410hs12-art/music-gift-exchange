@@ -188,8 +188,12 @@ async function refreshRoom({ quiet = false } = {}) {
     readDraftFromForm();
     return;
   }
-  if (quiet && document.getElementById("thankYou")) {
-    state.draft.thankYou = document.getElementById("thankYou").value;
+  const thankYou = document.getElementById("thankYou");
+  if (quiet && thankYou) {
+    // Keep the live reply field. iOS can drop focus or skip composition
+    // events, so a quiet poll must not rebuild #app while this form exists.
+    state.draft.thankYou = thankYou.value;
+    return;
   }
   if (quiet && document.getElementById("roomName")) {
     state.draft.roomName = document.getElementById("roomName").value;
@@ -941,6 +945,20 @@ async function revealRoom() {
     state.busy = false;
   }
 }
+
+app.addEventListener("compositionstart", (event) => {
+  if (event.target?.id === "thankYou") event.target.dataset.composing = "1";
+});
+
+app.addEventListener("compositionend", (event) => {
+  if (event.target?.id !== "thankYou") return;
+  delete event.target.dataset.composing;
+  state.draft.thankYou = event.target.value;
+});
+
+app.addEventListener("input", (event) => {
+  if (event.target?.id === "thankYou") state.draft.thankYou = event.target.value;
+});
 
 app.addEventListener("click", async (event) => {
   const link = event.target.closest("[data-link]");
