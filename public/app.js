@@ -188,8 +188,12 @@ async function refreshRoom({ quiet = false } = {}) {
     readDraftFromForm();
     return;
   }
-  if (quiet && document.getElementById("thankYou")) {
-    state.draft.thankYou = document.getElementById("thankYou").value;
+  const thankYou = document.getElementById("thankYou");
+  if (quiet && thankYou) {
+    state.draft.thankYou = thankYou.value;
+    // Replacing #app while the reply box is focused drops iOS keyboard
+    // focus and can wipe in-progress Zhuyin/IME composition.
+    if (isEditingThankYou(thankYou)) return;
   }
   if (quiet && document.getElementById("roomName")) {
     state.draft.roomName = document.getElementById("roomName").value;
@@ -721,6 +725,11 @@ function render() {
   return renderUnwrap();
 }
 
+function isEditingThankYou(el = document.getElementById("thankYou")) {
+  if (!el) return false;
+  return document.activeElement === el || el.dataset.composing === "1";
+}
+
 function readDraftFromForm() {
   const nickname = document.getElementById("nickname");
   if (!nickname) return;
@@ -941,6 +950,20 @@ async function revealRoom() {
     state.busy = false;
   }
 }
+
+app.addEventListener("compositionstart", (event) => {
+  if (event.target?.id === "thankYou") event.target.dataset.composing = "1";
+});
+
+app.addEventListener("compositionend", (event) => {
+  if (event.target?.id !== "thankYou") return;
+  delete event.target.dataset.composing;
+  state.draft.thankYou = event.target.value;
+});
+
+app.addEventListener("input", (event) => {
+  if (event.target?.id === "thankYou") state.draft.thankYou = event.target.value;
+});
 
 app.addEventListener("click", async (event) => {
   const link = event.target.closest("[data-link]");
